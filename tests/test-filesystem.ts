@@ -1,6 +1,11 @@
 import path from "node:path";
+import os from "node:os";
 import fs from "node:fs/promises";
-import { isPathInside, validateAllowedPath } from "../src/tools/path-guard.js";
+import {
+  isPathInside,
+  resolveCanonicalPath,
+  validateAllowedPath,
+} from "../src/tools/path-guard.js";
 import { createFilesystemTools } from "../src/tools/filesystem-tools.js";
 
 function assert(condition: boolean, message: string) {
@@ -20,7 +25,6 @@ async function runTests() {
   // 1. Testes unitários de isPathInside
   console.log("1. Testando isPathInside...");
 
-  // Subdiretório e arquivos internos
   assert(
     isPathInside(projectDir, path.join(projectDir, "src", "tools", "index.ts")),
     "Arquivo interno do projeto deve ser permitido"
@@ -33,8 +37,6 @@ async function runTests() {
     isPathInside(projectDir, projectDir),
     "O próprio diretório pai deve ser considerado contido nele mesmo"
   );
-
-  // Tentativa de path traversal
   assert(
     !isPathInside(projectDir, path.join(projectDir, "..", "outro-projeto", "segredo.env")),
     "Tentativa de path traversal com '..' para fora do projeto deve ser bloqueada"
@@ -47,14 +49,10 @@ async function runTests() {
     !isPathInside(obsidianDir, "G:\\CofreObsidian\\AgentePessoalFake\\nota.md"),
     "Pasta com prefixo similar deve ser bloqueada"
   );
-
-  // Unidade diferente (cross-drive)
   assert(
     !isPathInside("G:\\Projetos", "C:\\Windows\\System32\\calc.exe"),
     "Arquivo em outra unidade de disco (C: vs G:) deve ser bloqueado"
   );
-
-  // Case-insensitivity no Windows
   assert(
     isPathInside("g:\\cofreobsidian\\agentepessoal", "G:\\COFREOBSIDIAN\\AgentePessoal\\nota.md"),
     "Diferenças de maiúsculas/minúsculas no Windows devem ser tratadas corretamente"
@@ -79,13 +77,15 @@ async function runTests() {
     "Deve conter mensagem de erro clara informando 'Acesso negado'"
   );
 
+  const nullByteRes = validateAllowedPath(path.join(projectDir, "src\0.ts"), allowedDirs);
+  assert(nullByteRes.allowed === false, "Caminho contendo byte nulo deve ser bloqueado");
+
   console.log("✔ Testes de validateAllowedPath passaram com sucesso.\n");
 
   // 3. Testes de integração com as ferramentas (createFilesystemTools)
   console.log("3. Testando ferramentas de sistema de arquivos...");
   const fsTools = createFilesystemTools(allowedDirs);
 
-  // 3.1 Escrita e leitura autorizada dentro do projeto
   const tempTestFile = path.join(projectDir, "tests", "temp_sandbox_test.txt");
   const testContent = "Teste de escrita em diretório autorizado pelo Benito!";
 
@@ -111,13 +111,11 @@ async function runTests() {
       "list_directory deve listar o arquivo recém-criado"
     );
   } finally {
-    // Limpeza
     try {
       await fs.unlink(tempTestFile);
     } catch {}
   }
 
-  // 3.2 Tentativas bloqueadas fora dos diretórios permitidos
   const blockedFile = "C:\\Windows\\Temp\\arquivo_malicioso_teste.txt";
 
   const blockedWrite: any = await (fsTools.write_file as any).execute({
@@ -149,6 +147,146 @@ async function runTests() {
   );
 
   console.log("✔ Testes de ferramentas com trava de segurança passaram com sucesso!\n");
+
+  // 4. Testes de Symlinks / Junction Points NTFS (Issue #54)
+  console.log("4. Testando proteção real contra escape via symlink / junction point...");
+  const sandboxTempRoot = await fs.mkdtemp(path.join(projectDir, ".tmp-pathguard-test-"));
+  const outsideTempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "benito-outside-test-"));
+  const outsideSubDir = path.join(outsideTempRoot, "sub");
+  const outsideSecret = path.join(outsideSubDir, "segredo.txt");
+  const outsideEscapeJunction = path.join(sandboxTempRoot, "escape-junction");
+  const internalTargetDir = path.join(sandboxTempRoot, "interno");
+  const internalJunction = path.join(sandboxTempRoot, "internal-junction");
+  const internalFile = path.join(internalTargetDir, "ok.txt");
+  const danglingLink = path.join(sandboxTempRoot, "dangling-link");
+  const scopedTools = createFilesystemTools([sandboxTempRoot]);
+
+  try {
+    await fs.mkdir(outsideSubDir, { recursive: true });
+    await fs.writeFile(outsideSecret, "SEGREDO_FORA_DA_SANDBOX", "utf8");
+    await fs.mkdir(internalTargetDir, { recursive: true });
+    await fs.writeFile(internalFile, "CONTEUDO_INTERNO_OK", "utf8");
+
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await fs.symlink(outsideSubDir, outsideEscapeJunction, linkType);
+    await fs.symlink(internalTargetDir, internalJunction, linkType);
+
+    // 4.1 Junction apontando para fora deve ser bloqueado (direto, existente, novo e '..' após junction)
+    const juncDirect = validateAllowedPath(outsideEscapeJunction, [sandboxTempRoot]);
+    assert(juncDirect.allowed === false, "Junction apontando para fora deve ser bloqueado");
+    assert(
+      typeof juncDirect.error === "string" && juncDirect.error.includes("Acesso negado"),
+      "Bloqueio de junction deve retornar 'Acesso negado'"
+    );
+
+    const juncExisting = validateAllowedPath(
+      path.join(outsideEscapeJunction, "segredo.txt"),
+      [sandboxTempRoot]
+    );
+    assert(juncExisting.allowed === false, "Arquivo existente via junction externo deve ser bloqueado");
+
+    const juncNewFile = validateAllowedPath(
+      path.join(outsideEscapeJunction, "nova-subpasta", "novo.txt"),
+      [sandboxTempRoot]
+    );
+    assert(juncNewFile.allowed === false, "Novo arquivo em pasta inexistente via junction externo deve ser bloqueado");
+
+    const juncDotDotNewFile = validateAllowedPath(
+      `${outsideEscapeJunction}${path.sep}..${path.sep}escape-via-dotdot.txt`,
+      [sandboxTempRoot]
+    );
+    assert(
+      juncDotDotNewFile.allowed === false,
+      "Novo arquivo via '..' após junction externo deve ser bloqueado"
+    );
+
+    // 4.2 Tools devem negar leitura, escrita e listagem através do junction externo
+    const juncRead: any = await (scopedTools.read_file as any).execute({
+      filePath: path.join(outsideEscapeJunction, "segredo.txt"),
+    });
+    assert(juncRead.success === false && juncRead.error.includes("Acesso negado"), "read_file via junction externo deve falhar");
+
+    const juncWrite: any = await (scopedTools.write_file as any).execute({
+      filePath: path.join(outsideEscapeJunction, "nova-subpasta", "hack.txt"),
+      content: "escape!",
+    });
+    assert(juncWrite.success === false && juncWrite.error.includes("Acesso negado"), "write_file via junction externo deve falhar");
+
+    const juncList: any = await (scopedTools.list_directory as any).execute({
+      dirPath: outsideEscapeJunction,
+    });
+    assert(juncList.success === false && juncList.error.includes("Acesso negado"), "list_directory via junction externo deve falhar");
+
+    // 4.3 Junction apontando para dentro da sandbox deve continuar permitido
+    const internalCheck = validateAllowedPath(
+      path.join(internalJunction, "ok.txt"),
+      [sandboxTempRoot]
+    );
+    assert(internalCheck.allowed === true, "Junction interno apontando para dentro da sandbox deve ser permitido");
+
+    const internalRead: any = await (scopedTools.read_file as any).execute({
+      filePath: path.join(internalJunction, "ok.txt"),
+    });
+    assert(
+      internalRead.success === true && internalRead.content === "CONTEUDO_INTERNO_OK",
+      "read_file via junction interno deve funcionar"
+    );
+
+    // 4.4 Escrita de novo arquivo em subdiretório novo dentro da sandbox deve ser permitida
+    const safeNewFile = path.join(sandboxTempRoot, "nova-pasta-ok", "arquivo.txt");
+    const safeNewCheck = validateAllowedPath(safeNewFile, [sandboxTempRoot]);
+    assert(safeNewCheck.allowed === true, "Novo arquivo em pasta interna inexistente deve ser permitido");
+
+    const canonicalSafe = resolveCanonicalPath(safeNewFile);
+    assert(canonicalSafe.ok === true, "resolveCanonicalPath deve resolver novo arquivo interno");
+
+    // 4.5 Caminho relativo contendo '..' após junction externo
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(sandboxTempRoot);
+      const relEscape = validateAllowedPath(
+        `escape-junction${path.sep}..${path.sep}vazou.txt`,
+        [sandboxTempRoot]
+      );
+      assert(
+        relEscape.allowed === false,
+        "Caminho relativo 'escape-junction\\..\\vazou.txt' deve ser bloqueado"
+      );
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    // 4.6 Junction/symlink quebrado (dangling) apontando para fora + '..' após dangling
+    await fs.symlink(
+      path.join(outsideTempRoot, "pasta-inexistente"),
+      danglingLink,
+      linkType
+    );
+    const danglingDirect = validateAllowedPath(danglingLink, [sandboxTempRoot]);
+    assert(
+      danglingDirect.allowed === false,
+      "Junction/symlink quebrado (dangling) para fora deve ser bloqueado"
+    );
+    const danglingDotDot = validateAllowedPath(
+      `${danglingLink}${path.sep}..${path.sep}vazou-dangling.txt`,
+      [sandboxTempRoot]
+    );
+    assert(
+      danglingDotDot.allowed === false,
+      "Novo arquivo via '..' após junction/symlink quebrado externo deve ser bloqueado"
+    );
+
+    console.log("✔ Proteção real contra escape via symlink / junction point validada com sucesso!\n");
+  } finally {
+    for (const linkPath of [outsideEscapeJunction, internalJunction, danglingLink]) {
+      try {
+        await fs.unlink(linkPath);
+      } catch {}
+    }
+    await fs.rm(sandboxTempRoot, { recursive: true, force: true });
+    await fs.rm(outsideTempRoot, { recursive: true, force: true });
+  }
+
   console.log("🎉 Todos os testes de segurança do sistema de arquivos passaram!");
 }
 
